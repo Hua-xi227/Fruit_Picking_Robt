@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.example.fruitpickingrobt.service.control.CommandAckHandler;
+import org.example.fruitpickingrobt.service.telemetry.ArmParamsBridgeService;
 import org.example.fruitpickingrobt.service.telemetry.DeviceTelemetryService;
 import org.example.fruitpickingrobt.websocket.DeviceSessionRegistry;
 import org.slf4j.Logger;
@@ -38,15 +39,18 @@ public class LocationWebSocketHandler extends TextWebSocketHandler {
     private final ObjectMapper objectMapper;
     private final DeviceSessionRegistry deviceSessionRegistry;
     private final CommandAckHandler commandAckHandler;
+    private final ArmParamsBridgeService armParamsBridge;
 
     public LocationWebSocketHandler(DeviceTelemetryService telemetryService,
                                     ObjectMapper objectMapper,
                                     DeviceSessionRegistry deviceSessionRegistry,
-                                    CommandAckHandler commandAckHandler) {
+                                    CommandAckHandler commandAckHandler,
+                                    ArmParamsBridgeService armParamsBridge) {
         this.telemetryService = telemetryService;
         this.objectMapper = objectMapper;
         this.deviceSessionRegistry = deviceSessionRegistry;
         this.commandAckHandler = commandAckHandler;
+        this.armParamsBridge = armParamsBridge;
     }
 
     @Override
@@ -193,6 +197,13 @@ public class LocationWebSocketHandler extends TextWebSocketHandler {
                     objectMapper.writeValueAsString(payload), recordedAt);
         } catch (IOException e) {
             throw new IllegalStateException("设备消息转为 JSON 失败", e);
+        }
+
+        // 机械臂参数桥接：把旧版协议上报的机械臂数据同时写入 arm_telemetry，
+        // 供 /api/arm-telemetry 与网页面板读取（设备端无需改动）
+        if (payload.has("armParams") || payload.has("joint") || payload.has("joints")
+                || payload.has("pose") || payload.has("traj_joint")) {
+            armParamsBridge.onMessage(deviceId, payload);
         }
     }
 

@@ -38,6 +38,18 @@ public class ArmTelemetryController {
     @Resource
     private JdbcTemplate jdbc;
 
+    @Resource
+    private org.example.fruitpickingrobt.service.telemetry.ArmParamsBridgeService armParamsBridge;
+
+    /**
+     * 桥接调试：GET /api/arm-telemetry/debug
+     * 返回最近一次收到的旧协议机械臂载荷与解析结果，用于确认设备端字段格式。
+     */
+    @GetMapping("/debug")
+    public Map<String, Object> debug() {
+        return result(armParamsBridge.snapshot());
+    }
+
     /** 最新一帧：GET /api/arm-telemetry/latest */
     @GetMapping("/latest")
     public Map<String, Object> latest() {
