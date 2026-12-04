@@ -108,5 +108,6 @@ security:
       - /ws/**
       - /api/chassis/**
       - /api/arm-telemetry/**
+      - /api/orchard/**
     admin-paths:
       - /api/v1/admin/**
