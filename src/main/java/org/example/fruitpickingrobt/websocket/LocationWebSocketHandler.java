@@ -148,6 +148,28 @@ public class LocationWebSocketHandler extends TextWebSocketHandler {
         }
     }
 
+    /**
+     * 服务端主动向网页推送一条事件（急停 / 解除急停等）。
+     * 只发给订阅了该 deviceId 的会话；未订阅的会话照常接收（兼容旧行为）。
+     */
+    public void pushEvent(String deviceId, String json) {
+        TextMessage msg = new TextMessage(json);
+        for (WebSocketSession session : sessions) {
+            String sub = sessionSubscriptions.get(session.getId());
+            if (sub != null && deviceId != null && !sub.equals(deviceId)) {
+                continue;
+            }
+            if (!session.isOpen()) {
+                continue;
+            }
+            try {
+                session.sendMessage(msg);
+            } catch (IOException e) {
+                log.warn("[事件推送] 发送失败: id={}, {}", session.getId(), e.getMessage());
+            }
+        }
+    }
+
     public void handleLocation(ObjectNode message) {
         double latitude = requiredNumber(message, "lat", "latitude");
         double longitude = requiredNumber(message, "lng", "longitude", "lon");
@@ -170,8 +192,7 @@ public class LocationWebSocketHandler extends TextWebSocketHandler {
         save(message, DeviceTelemetryService.STATUS, "status", null, null);
     }
 
-    public void handleArmParams(ObjectNode message) {
-        JsonNode params = first(message, "armParams", "params", "parameters");
+    public void handleArmParams(ObjectNode message) {        JsonNode params = first(message, "armParams", "params", "parameters");
         if (params == null || params.isNull() || (params.isContainerNode() && params.size() == 0)) {
             throw new IllegalArgumentException("机械臂消息缺少参数");
         }

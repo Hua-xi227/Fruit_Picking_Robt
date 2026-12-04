@@ -7,6 +7,8 @@ import org.example.fruitpickingrobt.dao.chassis.ChassisCommandDAO;
 import org.example.fruitpickingrobt.entity.chassis.ChassisCommand;
 import org.example.fruitpickingrobt.store.ChassisStateCache;
 import org.example.fruitpickingrobt.websocket.DeviceSessionRegistry;
+import org.example.fruitpickingrobt.websocket.FrontendSessionRegistry;
+import org.example.fruitpickingrobt.websocket.LocationWebSocketHandler;
 import org.springframework.stereotype.Service;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
@@ -44,17 +46,23 @@ public class ChassisCommandService {
     private final ChassisStateCache cache;
     private final ObjectMapper objectMapper;
     private final EmergencyStopGuard emergencyStopGuard;
+    private final FrontendSessionRegistry frontendRegistry;
+    private final LocationWebSocketHandler locationHandler;
 
     public ChassisCommandService(DeviceSessionRegistry registry,
                                  ChassisCommandDAO dao,
                                  ChassisStateCache cache,
                                  ObjectMapper objectMapper,
-                                 EmergencyStopGuard emergencyStopGuard) {
+                                 EmergencyStopGuard emergencyStopGuard,
+                                 FrontendSessionRegistry frontendRegistry,
+                                 LocationWebSocketHandler locationHandler) {
         this.registry = registry;
         this.dao = dao;
         this.cache = cache;
         this.objectMapper = objectMapper;
         this.emergencyStopGuard = emergencyStopGuard;
+        this.frontendRegistry = frontendRegistry;
+        this.locationHandler = locationHandler;
     }
 
     /**
@@ -83,21 +91,22 @@ public class ChassisCommandService {
             cmd.setMessage("不支持的动作: " + action);
             return cmd;
         }
+        // ★ 急停/清错先操作状态标志（本地守卫），不依赖设备是否在线。
+        //   这样即使设备离线，急停也会立刻锁死后续运动指令，并把事件推给网页。
+        if ("emergency_stop".equals(action)) {
+            emergencyStopGuard.trigger(deviceId);
+        } else if ("clear_error".equals(action)) {
+            emergencyStopGuard.release(deviceId);
+        }
+
         // 设备在线检查：直接查内存 ConcurrentHashMap，O(1)，不查数据库
         if (!registry.isOnline(deviceId)) {
             cmd.setResult(ChassisCommand.RESULT_OFFLINE);
             cmd.setMessage("设备不在线，指令未下发");
             dao.insert(cmd);
+            // 设备离线也要把事件推给网页：急停/解除急停必须在页面可见
+            broadcastActionToFrontend(deviceId, action, cmd);
             return cmd;
-        }
-
-        // ★ 急停/清错先操作状态标志，再下发命令。
-        //   急停置位必须在下发之前完成——这样后续任何 forwardMotion 线程
-        //   都能立即看到急停激活，从根本上阻止运动指令覆盖急停。
-        if ("emergency_stop".equals(action)) {
-            emergencyStopGuard.trigger(deviceId);
-        } else if ("clear_error".equals(action)) {
-            emergencyStopGuard.release(deviceId);
         }
 
         try {
@@ -123,6 +132,7 @@ public class ChassisCommandService {
             cmd.setResult(ChassisCommand.RESULT_OFFLINE);
             cmd.setMessage("设备会话已断开");
             dao.markResult(cmd.getId(), cmd.getResult(), cmd.getMessage());
+            broadcastActionToFrontend(deviceId, action, cmd);
             return cmd;
         }
         try {
@@ -136,11 +146,34 @@ public class ChassisCommandService {
         }
         dao.markResult(cmd.getId(), cmd.getResult(), cmd.getMessage());
 
+        // 把动作事件推给网页：急停 / 解除急停需要前端立即可见（设备数据状态管理 · 任务 6）
+        broadcastActionToFrontend(deviceId, action, cmd);
+
         // 急停后要把目标速度也清掉，避免车载控制环继续按旧目标跑
         if ("emergency_stop".equals(action) || "stop".equals(action)) {
             cache.saveTarget(deviceId, 0.0, 0.0);
         }
         return cmd;
+    }
+
+    /** 把动作结果广播给订阅该设备的网页（前端据此展示急停状态） */
+    private void broadcastActionToFrontend(String deviceId, String action, ChassisCommand cmd) {
+        try {
+            ObjectNode event = objectMapper.createObjectNode();
+            event.put("type", action);              // emergency_stop / clear_error / enable / stop
+            event.put("deviceId", deviceId);
+            event.put("action", action);
+            event.put("commandId", cmd.getId() == null ? 0 : cmd.getId());
+            event.put("result", cmd.getResult());
+            event.put("message", cmd.getMessage());
+            event.put("timestamp", System.currentTimeMillis());
+            // 两条通道都推：/ws/frontend（frontendRegistry）与 /ws-frontend（locationHandler）
+            frontendRegistry.broadcast(deviceId, event.toString());
+            locationHandler.pushEvent(deviceId, event.toString());
+            log.info("[前端推送] action={}, deviceId={}, result={}", action, deviceId, cmd.getResult());
+        } catch (Exception e) {
+            log.warn("[前端推送] 动作事件推送失败: {}", e.getMessage());
+        }
     }
 
     /**
