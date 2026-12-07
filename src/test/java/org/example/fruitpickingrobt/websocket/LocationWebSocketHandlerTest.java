@@ -3,7 +3,11 @@ package org.example.fruitpickingrobt.websocket;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.example.fruitpickingrobt.service.control.CommandAckHandler;
+import org.example.fruitpickingrobt.service.telemetry.ArmParamsBridgeService;
 import org.example.fruitpickingrobt.service.telemetry.DeviceTelemetryService;
+import org.example.fruitpickingrobt.service.telemetry.WorkSessionService;
+import org.example.fruitpickingrobt.store.GuiFrameCache;
+import org.example.fruitpickingrobt.store.GuiStateCache;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -28,6 +32,10 @@ class LocationWebSocketHandlerTest {
     private DeviceTelemetryService telemetryService;
     private DeviceSessionRegistry deviceSessionRegistry;
     private CommandAckHandler commandAckHandler;
+    private ArmParamsBridgeService armParamsBridge;
+    private WorkSessionService workSessionService;
+    private GuiStateCache guiStateCache;
+    private GuiFrameCache guiFrameCache;
     private LocationWebSocketHandler handler;
 
     @BeforeEach
@@ -35,8 +43,13 @@ class LocationWebSocketHandlerTest {
         telemetryService = mock(DeviceTelemetryService.class);
         deviceSessionRegistry = mock(DeviceSessionRegistry.class);
         commandAckHandler = mock(CommandAckHandler.class);
+        armParamsBridge = mock(ArmParamsBridgeService.class);
+        workSessionService = mock(WorkSessionService.class);
+        guiStateCache = mock(GuiStateCache.class);
+        guiFrameCache = mock(GuiFrameCache.class);
         handler = new LocationWebSocketHandler(
-                telemetryService, objectMapper, deviceSessionRegistry, commandAckHandler);
+                telemetryService, objectMapper, deviceSessionRegistry, commandAckHandler,
+                armParamsBridge, guiStateCache, guiFrameCache, workSessionService);
     }
 
     @Test

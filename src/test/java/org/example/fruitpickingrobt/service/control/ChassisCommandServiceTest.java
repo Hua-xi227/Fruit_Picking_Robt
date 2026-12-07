@@ -44,7 +44,8 @@ class ChassisCommandServiceTest {
         cache = mock(ChassisStateCache.class);
         guard = new EmergencyStopGuard();
         session = mock(WebSocketSession.class);
-        service = new ChassisCommandService(registry, dao, cache, objectMapper, guard);
+        service = new ChassisCommandService(registry, dao, cache, objectMapper, guard,
+                null, null);
 
         when(registry.getSession("car-001")).thenReturn(session);
         when(session.isOpen()).thenReturn(true);

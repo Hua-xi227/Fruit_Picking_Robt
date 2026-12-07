@@ -6,6 +6,9 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.example.fruitpickingrobt.service.control.CommandAckHandler;
 import org.example.fruitpickingrobt.service.telemetry.ArmParamsBridgeService;
 import org.example.fruitpickingrobt.service.telemetry.DeviceTelemetryService;
+import org.example.fruitpickingrobt.service.telemetry.WorkSessionService;
+import org.example.fruitpickingrobt.store.GuiFrameCache;
+import org.example.fruitpickingrobt.store.GuiStateCache;
 import org.example.fruitpickingrobt.websocket.DeviceSessionRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -22,6 +25,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeParseException;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
 
@@ -40,17 +44,28 @@ public class LocationWebSocketHandler extends TextWebSocketHandler {
     private final DeviceSessionRegistry deviceSessionRegistry;
     private final CommandAckHandler commandAckHandler;
     private final ArmParamsBridgeService armParamsBridge;
+    private final GuiStateCache guiStateCache;
+    private final GuiFrameCache guiFrameCache;
+    private final WorkSessionService workSessionService;
+    /** 已打过「首次收到」日志的 deviceId:channel，避免每帧刷屏 */
+    private final Set<String> guiFrameLogged = ConcurrentHashMap.newKeySet();
 
     public LocationWebSocketHandler(DeviceTelemetryService telemetryService,
                                     ObjectMapper objectMapper,
                                     DeviceSessionRegistry deviceSessionRegistry,
                                     CommandAckHandler commandAckHandler,
-                                    ArmParamsBridgeService armParamsBridge) {
+                                    ArmParamsBridgeService armParamsBridge,
+                                    GuiStateCache guiStateCache,
+                                    GuiFrameCache guiFrameCache,
+                                    WorkSessionService workSessionService) {
         this.telemetryService = telemetryService;
         this.objectMapper = objectMapper;
         this.deviceSessionRegistry = deviceSessionRegistry;
         this.commandAckHandler = commandAckHandler;
         this.armParamsBridge = armParamsBridge;
+        this.guiStateCache = guiStateCache;
+        this.guiFrameCache = guiFrameCache;
+        this.workSessionService = workSessionService;
     }
 
     @Override
@@ -143,8 +158,76 @@ public class LocationWebSocketHandler extends TextWebSocketHandler {
             case "armParams":
                 handleArmParams(message);
                 break;
+            case "guiState":
+                handleGuiState(message);
+                break;
+            case "guiFrame":
+                handleGuiFrame(message);
+                break;
             default:
                 // 其他消息只广播。
+        }
+    }
+
+    /**
+     * 处理 GUI 全量状态快照（gui_state，约 1Hz）。
+     *
+     * 只缓存最新态、不落 location_records：
+     *   gui_state 是「全量替换快照」，每条都是完整状态而非增量，
+     *   落库等于 86400 条/天/设备且历史价值为零。
+     *   与《机器人云端同步字段说明》一致 ——「GUI 全量状态和各图像通道只缓存最新值」。
+     */
+    private void handleGuiState(ObjectNode message) {
+        String deviceId = deviceId(message);
+        try {
+            ObjectNode snapshot = message.deepCopy();
+            snapshot.put("receivedAt", System.currentTimeMillis());
+            guiStateCache.save(deviceId, snapshot);
+            // 作业统计：把 gui_state.telemetry 整理成「一次作业一条记录」
+            workSessionService.onGuiState(deviceId, snapshot);
+            // 诊断日志：确认设备端的新版 GUI 同步是否已连通（排查时 grep 「GUI全量状态」）
+            JsonNode tele = snapshot.path("telemetry");
+            log.info("[GUI全量状态] deviceId={} phase={} picked={} detected={} scan={}/{}",
+                    deviceId,
+                    tele.path("phase").asText(""),
+                    tele.path("picked").asInt(-1),
+                    tele.path("detected").asInt(-1),
+                    tele.path("scan_display_index").asInt(-1),
+                    tele.path("scan_total").asInt(-1));
+        } catch (Exception e) {
+            log.warn("缓存 GUI 全量状态失败: deviceId={}, {}", deviceId, e.getMessage());
+        }
+    }
+
+    /**
+     * 处理 GUI 图像帧（gui_frame，各通道最多约 5 帧/秒）。
+     *
+     * 按 channel 分格存（camera / detection / navigation 各占一格），互不覆盖。
+     * 文档：image=null 表示清空该通道；width/height 为 0 时同样视为清空。
+     */
+    private void handleGuiFrame(ObjectNode message) {
+        String deviceId = deviceId(message);
+        String channel = message.path("channel").asText("");
+        if (channel.isEmpty()) {
+            return;
+        }
+        JsonNode imageNode = message.get("image");
+        String image = (imageNode == null || imageNode.isNull()) ? null : imageNode.asText("");
+        int width = message.path("width").asInt(0);
+        int height = message.path("height").asInt(0);
+        Long capturedAt = message.hasNonNull("capturedAt")
+                ? message.get("capturedAt").asLong() : null;
+        try {
+            guiFrameCache.put(deviceId, channel, image, capturedAt, width, height);
+            // 诊断日志：首次收到某通道时打一条，便于确认三通道是否都在推
+            if (!guiFrameLogged.contains(deviceId + ":" + channel)) {
+                guiFrameLogged.add(deviceId + ":" + channel);
+                log.info("[GUI图像帧] deviceId={} channel={} 首次收到 {}x{}",
+                        deviceId, channel, width, height);
+            }
+        } catch (Exception e) {
+            log.warn("缓存 GUI 图像帧失败: deviceId={}, channel={}, {}",
+                    deviceId, channel, e.getMessage());
         }
     }
 
@@ -262,6 +345,13 @@ public class LocationWebSocketHandler extends TextWebSocketHandler {
         } // 结束通用状态遥测识别分支。
         if (normalized.equals("armparams") || normalized.equals("armparameters")) {
             return "armParams";
+        }
+        // —— 新版 GUI 同步协议（《机器人云端同步字段说明》）——
+        if (normalized.equals("guistate")) {
+            return "guiState";
+        }
+        if (normalized.equals("guiframe")) {
+            return "guiFrame";
         }
         return "";
     }
